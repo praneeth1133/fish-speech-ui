@@ -5,6 +5,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Activity, Server, Cpu, Wifi } from "lucide-react";
+import { ChangePassword } from "@/components/change-password";
+import { OFFICIAL_TAG_STRINGS } from "@/lib/expression-tags";
 
 interface HealthInfo {
   status: string;
@@ -36,6 +38,9 @@ export default function SettingsPage() {
 
       <div className="flex-1 overflow-auto p-6">
         <div className="max-w-3xl space-y-6">
+          {/* Security — change password + sign out */}
+          <ChangePassword />
+
           {/* Server Status */}
           <Card>
             <CardHeader>
@@ -143,32 +148,22 @@ export default function SettingsPage() {
             </CardHeader>
             <CardContent className="space-y-3">
               <p className="text-sm text-muted-foreground">
-                Use these tags inline in your text for expressive speech:
+                Official Fish Speech markers — use inline for expressive speech.
+                These are the exact spellings the model is trained on, so they&apos;re
+                the most reliable:
               </p>
               <div className="flex flex-wrap gap-2">
-                {[
-                  "[laughs]",
-                  "[whispers]",
-                  "[excited]",
-                  "[sad]",
-                  "[angry]",
-                  "[surprised]",
-                  "[sarcastic]",
-                  "[sighs]",
-                  "[coughs]",
-                  "[gasps]",
-                  "[cheerful]",
-                  "[nervous]",
-                  "[serious]",
-                  "[calm]",
-                ].map((tag) => (
+                {OFFICIAL_TAG_STRINGS.map((tag) => (
                   <Badge key={tag} variant="outline" className="text-xs font-mono">
-                    {tag}
+                    [{tag}]
                   </Badge>
                 ))}
               </div>
               <p className="text-xs text-muted-foreground">
-                Fish Speech S2 supports 15,000+ emotion and style tags
+                Beyond these, S2 Pro understands 15,000+ free-form descriptions —
+                e.g. <span className="font-mono">[professional broadcast tone]</span> or{" "}
+                <span className="font-mono">[whisper in a small voice]</span>. Add your own
+                from the Expression Tags picker on the Text-to-Speech page.
               </p>
             </CardContent>
           </Card>

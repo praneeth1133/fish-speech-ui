@@ -50,4 +50,9 @@ next-env.d.ts
 /scripts/vctk-work/voices/
 /scripts/vctk-work/manifest.urls
 
+# local dev log + one-time voice-registration fixtures (not runtime assets)
+/dev-server.log
+*.log
+/scripts/el-work/wav/
+
 .vercel

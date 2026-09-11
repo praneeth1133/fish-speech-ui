@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { backendFetch } from "../../_lib/backend";
+import { getPresetById } from "@/lib/omnivoice-presets";
 
 export const maxDuration = 300;
 
@@ -43,37 +44,53 @@ export const maxDuration = 300;
  * Response: audio/wav stream.
  */
 
-const DEFAULT_SPACE_URL = "https://k2-fsa-omnivoice.hf.space";
+// OmniVoice Spaces, tried in order; the first that returns audio wins. Zero-GPU
+// Spaces pause unpredictably, so a single URL is not reliable — hence the
+// fallback chain. The original k2-fsa Space (currently running) is first.
+// Extend/override via OMNIVOICE_SPACE_URL (comma-separated): those URLs are
+// tried BEFORE these defaults, but the defaults always remain as fallbacks.
+const DEFAULT_SPACE_URLS = [
+  "https://k2-fsa-omnivoice.hf.space",
+  "https://thestatefarmguy12-omnivoice.hf.space",
+];
 
-// GET /api/omnivoice/tts — simple health check that confirms which Space
-// URL is configured and whether a token is set. Useful for debugging prod
-// env-var wiring without having to trigger a full generation.
-export async function GET() {
-  const SPACE_URL = (process.env.OMNIVOICE_SPACE_URL || DEFAULT_SPACE_URL).replace(
-    /\/$/,
-    ""
+function getSpaceUrls(): string[] {
+  const env = (process.env.OMNIVOICE_SPACE_URL || "").trim();
+  const envList = env
+    ? env.split(",").map((s) => s.trim()).filter(Boolean)
+    : [];
+  const all = [...envList, ...DEFAULT_SPACE_URLS].map((u) =>
+    u.replace(/\/$/, ""),
   );
-  const hasToken = !!process.env.HF_TOKEN;
-  const isPublicSpace = SPACE_URL === DEFAULT_SPACE_URL;
+  return Array.from(new Set(all));
+}
+
+interface GradioFileData {
+  path: string;
+  orig_name: string;
+  mime_type: string;
+  size: number | null;
+  url: string | null;
+  is_stream: boolean;
+  meta: { _type: "gradio.FileData" };
+}
+
+// GET /api/omnivoice/tts — health check: which Spaces are in the fallback
+// chain and whether a token is set.
+export async function GET() {
   return Response.json({
     ok: true,
-    space_url: SPACE_URL,
-    has_token: hasToken,
-    using_public_space: isPublicSpace,
-    notice: isPublicSpace
-      ? "Using the free public Space on Zero-GPU — it is often unavailable. " +
-        "Set OMNIVOICE_SPACE_URL to your duplicated paid Space for reliability."
-      : "Custom Space URL configured. Generation should be reliable.",
+    space_urls: getSpaceUrls(),
+    has_token: !!process.env.HF_TOKEN,
+    notice:
+      "OmniVoice tries these Spaces in order (Zero-GPU — any can pause). " +
+      "Override/extend the chain via OMNIVOICE_SPACE_URL (comma-separated).",
   });
 }
 
 export async function POST(request: NextRequest) {
-  const SPACE_URL = (process.env.OMNIVOICE_SPACE_URL || DEFAULT_SPACE_URL).replace(
-    /\/$/,
-    ""
-  );
+  const spaceUrls = getSpaceUrls();
   const HF_TOKEN = process.env.HF_TOKEN || "";
-  const isPublicSpace = SPACE_URL === DEFAULT_SPACE_URL;
 
   let body: Record<string, unknown>;
   try {
@@ -85,6 +102,29 @@ export async function POST(request: NextRequest) {
   const rawText = ((body.text as string) || "").trim();
   if (!rawText) return jsonError(400, "'text' is required");
   if (rawText.length > 5000) return jsonError(400, "text too long (max 5000 chars)");
+
+  // Voice preset support (parity with Fish's voiceId): a caller can pass
+  // `voiceId` (or `voice_id`) from GET /api/omnivoice/voices, and we expand it
+  // into the design attributes / fish-clone the preset represents. Explicit
+  // fields in the body still win over the preset.
+  const presetId = (body.voiceId as string) || (body.voice_id as string);
+  if (presetId) {
+    const preset = getPresetById(presetId);
+    if (preset) {
+      if (preset.fishSpeechVoiceId) {
+        body.fish_speech_voice_id ??= preset.fishSpeechVoiceId;
+        body.mode ??= "clone";
+      } else {
+        body.mode ??= "design";
+        body.gender ??= preset.gender || "Auto";
+        body.age ??= preset.age || "Auto";
+        body.pitch ??= preset.pitch || "Auto";
+        body.style ??= preset.style || "Auto";
+        body.accent ??= preset.accent || "Auto";
+        body.dialect ??= preset.dialect || "Auto";
+      }
+    }
+  }
 
   // Strip expression tags so OmniVoice doesn't speak them literally.
   // Pause tags are converted to punctuation (commas / periods / em-dashes)
@@ -98,19 +138,20 @@ export async function POST(request: NextRequest) {
 
   const language = (body.language as string) || "Auto";
   let mode = (body.mode as string) || "clone"; // "clone" or "design"
-  let refAudioB64 = body.ref_audio_b64 as string | undefined;
+  const refAudioB64 = body.ref_audio_b64 as string | undefined;
   const refAudioUrl = body.ref_audio_url as string | undefined;
   const refText = (body.ref_text as string) || "";
   const fishSpeechVoiceId = body.fish_speech_voice_id as string | undefined;
 
-  // Holds the Gradio file upload path (set either from a Fish Speech bridge
-  // voice or from a user-provided base64/url clone upload).
-  let uploadedRefPath: string | null = null;
+  // Determine the reference audio bytes ONCE. They are uploaded to each Space
+  // individually inside the fallback loop below — every Gradio Space needs its
+  // own staged /upload path (a data URL, or a path from another Space, fails
+  // pydantic validation). Source priority: Fish Speech bridge voice, then an
+  // inline base64 clone upload, then a URL.
+  let refBytes: Uint8Array | null = null;
+  let refFilename = "reference.wav";
+  let refCtype = "audio/wav";
 
-  // When a Fish Speech voice id is supplied, pull its reference WAV directly
-  // from the local backend and feed it into OmniVoice's _clone_fn. This is
-  // how we make every Fish Speech reference voice available inside OmniVoice
-  // without the user having to upload audio manually.
   if (fishSpeechVoiceId && !refAudioB64 && !refAudioUrl) {
     if (!/^[a-zA-Z0-9\-_]+$/.test(fishSpeechVoiceId)) {
       return jsonError(400, "Invalid fish_speech_voice_id");
@@ -128,64 +169,32 @@ export async function POST(request: NextRequest) {
             : `Failed to fetch Fish Speech reference audio (${sampleResp.status})`
         );
       }
-      const wavBuf = await sampleResp.arrayBuffer();
-      const contentType = sampleResp.headers.get("Content-Type") || "audio/wav";
-      // Upload into Gradio's sandbox first. Passing a raw data URL in the
-      // FileData payload makes Gradio 5 pydantic reject it with a
-      // "ValidationError: 1 validation error for FileData" — the modern
-      // queue API wants an actual /tmp/gradio/<path> that the Space has
-      // already accepted via its /upload endpoint.
-      const space = (process.env.OMNIVOICE_SPACE_URL || DEFAULT_SPACE_URL).replace(/\/$/, "");
-      const token = process.env.HF_TOKEN || "";
-      uploadedRefPath = await uploadToGradio(
-        space,
-        token,
-        new Uint8Array(wavBuf),
-        `${fishSpeechVoiceId}.wav`,
-        contentType
-      );
-      mode = "clone"; // Force clone mode whenever a Fish Speech voice is attached
+      refBytes = new Uint8Array(await sampleResp.arrayBuffer());
+      refCtype = sampleResp.headers.get("Content-Type") || "audio/wav";
+      refFilename = `${fishSpeechVoiceId}.wav`;
+      mode = "clone"; // a reference voice always means clone mode
     } catch (err) {
-      return jsonError(
-        502,
-        `Couldn't stage Fish Speech reference for OmniVoice: ${String(err)}`
-      );
+      return jsonError(502, `Couldn't fetch Fish Speech reference: ${String(err)}`);
+    }
+  } else if (refAudioB64) {
+    const match = refAudioB64.match(/^data:([^;]+);base64,(.*)$/);
+    const dataPart = match ? match[2] : refAudioB64;
+    refCtype = match?.[1] || "audio/wav";
+    const buf = Buffer.from(dataPart, "base64");
+    if (buf.length > 0) refBytes = new Uint8Array(buf);
+    mode = "clone";
+  } else if (refAudioUrl) {
+    try {
+      const r = await fetch(refAudioUrl);
+      if (!r.ok) throw new Error(`status ${r.status}`);
+      refBytes = new Uint8Array(await r.arrayBuffer());
+      refCtype = r.headers.get("Content-Type") || refCtype;
+      mode = "clone";
+    } catch (err) {
+      return jsonError(502, `Couldn't fetch reference audio URL: ${String(err)}`);
     }
   }
 
-  // If the caller sent an inline clone upload (Clone mode), stage it through
-  // Gradio's /upload too so the FileData object we pass to _clone_fn always
-  // points at a Space-hosted path, never a data URL.
-  if (!uploadedRefPath && (refAudioB64 || refAudioUrl)) {
-    try {
-      let bytes: Uint8Array;
-      let filename = "reference.wav";
-      let ctype = "audio/wav";
-      if (refAudioB64) {
-        const match = refAudioB64.match(/^data:([^;]+);base64,(.*)$/);
-        const dataPart = match ? match[2] : refAudioB64;
-        ctype = match?.[1] || "audio/wav";
-        bytes = Buffer.from(dataPart, "base64");
-      } else if (refAudioUrl) {
-        const r = await fetch(refAudioUrl);
-        if (!r.ok) throw new Error(`Could not fetch ref audio URL: ${r.status}`);
-        bytes = new Uint8Array(await r.arrayBuffer());
-        ctype = r.headers.get("Content-Type") || ctype;
-      } else {
-        bytes = new Uint8Array();
-      }
-      if (bytes.length > 0) {
-        const space = (process.env.OMNIVOICE_SPACE_URL || DEFAULT_SPACE_URL).replace(/\/$/, "");
-        const token = process.env.HF_TOKEN || "";
-        uploadedRefPath = await uploadToGradio(space, token, bytes, filename, ctype);
-      }
-    } catch (err) {
-      return jsonError(
-        502,
-        `Couldn't stage reference audio for OmniVoice: ${String(err)}`
-      );
-    }
-  }
   const instruct = (body.instruct as string) || "";
   const numStep = clampInt(body.num_step, 4, 64, 32);
   const guidanceScale = clampFloat(body.guidance_scale, 0.5, 5.0, 2.0);
@@ -195,29 +204,8 @@ export async function POST(request: NextRequest) {
   const preprocess = body.preprocess_prompt !== false;
   const postprocess = body.postprocess_output !== false;
 
-  // Build a Gradio 5-compliant FileData payload. The queue-based endpoint
-  // requires a real server-side `path` (returned by /gradio_api/upload) plus
-  // the {_type: "gradio.FileData"} marker on meta; any other shape trips
-  // pydantic validation with "1 validation error for FileData".
-  const refAudioArg = uploadedRefPath
-    ? {
-        path: uploadedRefPath,
-        orig_name: uploadedRefPath.split("/").pop() || "reference.wav",
-        mime_type: "audio/wav",
-        size: null,
-        url: null,
-        is_stream: false,
-        meta: { _type: "gradio.FileData" },
-      }
-    : null;
-
-  // Only pass the user-supplied instruct through. OmniVoice expects this
-  // field to use its controlled vocabulary (e.g. "male, elderly, high pitch"),
-  // so we trust whatever the caller put there and never append our own text.
-  const instructFinal = instruct;
-
   // OmniVoice exposes two Gradio functions:
-  //   fn_index 0 = _clone_fn   — used when ref_audio is provided
+  //   fn_index 0 = _clone_fn   — used when a reference voice is provided
   //   fn_index 1 = _design_fn  — used when describing via attribute dropdowns
   const useClone = mode === "clone";
   const fnIndex: 0 | 1 = useClone ? 0 : 1;
@@ -225,51 +213,71 @@ export async function POST(request: NextRequest) {
   // Duration as number ("" in Gradio = null/auto)
   const durationArg = duration >= 0 ? duration : null;
 
-  const data: unknown[] = useClone
-    ? [
-        cleanText,      // [0] text
-        language,       // [1] language
-        refAudioArg,    // [2] ref_audio (FileData | null)
-        refText,        // [3] ref_text
-        instructFinal,  // [4] instruct
-        numStep,        // [5] inference steps
-        guidanceScale,  // [6] guidance scale
-        denoise,        // [7] denoise
-        speed,          // [8] speed
-        durationArg,    // [9] duration
-        preprocess,     // [10] preprocess_prompt
-        postprocess,    // [11] postprocess_output
-      ]
-    : [
-        cleanText,                                  // [0] text
-        language,                                   // [1] language
-        numStep,                                    // [2] steps
-        guidanceScale,                              // [3] cfg
-        denoise,                                    // [4] denoise
-        speed,                                      // [5] speed
-        durationArg,                                // [6] duration
-        preprocess,                                 // [7] preprocess
-        postprocess,                                // [8] postprocess
-        (body.gender as string) || "Auto",          // [9] gender
-        (body.age as string) || "Auto",             // [10] age
-        (body.pitch as string) || "Auto",           // [11] pitch
-        (body.style as string) || "Auto",           // [12] style
-        (body.accent as string) || "Auto",          // [13] English accent
-        (body.dialect as string) || "Auto",         // [14] Chinese dialect
-      ];
-
-  // Try up to 2 attempts: the Zero-GPU public Space often fails the first call
-  // after a cold boot and succeeds on retry. For paid Spaces the retry is
-  // essentially free (it only runs after a genuine error).
-  const MAX_ATTEMPTS = isPublicSpace ? 2 : 1;
+  // Fallback loop: try each Space in order. The reference clip (if any) is
+  // staged on THIS Space first, then we call its clone/design endpoint. The
+  // first Space that returns audio wins; we fall through on any failure
+  // (paused Space, rejected upload, generation error).
   let lastError = "";
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const result = await callSpaceOnce({
-      spaceUrl: SPACE_URL,
-      token: HF_TOKEN,
-      fnIndex,
-      data,
-    });
+  for (const spaceUrl of spaceUrls) {
+    let refAudioArg: GradioFileData | null = null;
+    if (refBytes) {
+      try {
+        const path = await uploadToGradio(
+          spaceUrl,
+          HF_TOKEN,
+          refBytes,
+          refFilename,
+          refCtype,
+        );
+        refAudioArg = {
+          path,
+          orig_name: path.split("/").pop() || "reference.wav",
+          mime_type: "audio/wav",
+          size: null,
+          url: null,
+          is_stream: false,
+          meta: { _type: "gradio.FileData" },
+        };
+      } catch (err) {
+        lastError = `Couldn't stage reference on ${spaceUrl}: ${String(err)}`;
+        continue; // try the next Space
+      }
+    }
+
+    const data: unknown[] = useClone
+      ? [
+          cleanText,      // [0] text
+          language,       // [1] language
+          refAudioArg,    // [2] ref_audio (FileData | null)
+          refText,        // [3] ref_text
+          instruct,       // [4] instruct
+          numStep,        // [5] inference steps
+          guidanceScale,  // [6] guidance scale
+          denoise,        // [7] denoise
+          speed,          // [8] speed
+          durationArg,    // [9] duration
+          preprocess,     // [10] preprocess_prompt
+          postprocess,    // [11] postprocess_output
+        ]
+      : [
+          cleanText,                                  // [0] text
+          language,                                   // [1] language
+          numStep,                                    // [2] steps
+          guidanceScale,                              // [3] cfg
+          denoise,                                    // [4] denoise
+          speed,                                      // [5] speed
+          durationArg,                                // [6] duration
+          preprocess,                                 // [7] preprocess
+          postprocess,                                // [8] postprocess
+          (body.gender as string) || "Auto",          // [9] gender
+          (body.age as string) || "Auto",             // [10] age
+          (body.pitch as string) || "Auto",           // [11] pitch
+          (body.style as string) || "Auto",           // [12] style
+          (body.accent as string) || "Auto",          // [13] English accent
+          (body.dialect as string) || "Auto",         // [14] Chinese dialect
+        ];
+
+    const result = await callSpaceOnce({ spaceUrl, token: HF_TOKEN, fnIndex, data });
     if (result.audio) {
       return new Response(result.audio, {
         headers: {
@@ -279,29 +287,58 @@ export async function POST(request: NextRequest) {
           "X-Generator": "omnivoice",
           "X-Language": language,
           "X-Mode": mode,
-          "X-Attempts": String(attempt),
+          "X-Space": spaceUrl,
           "Cache-Control": "no-store",
         },
       });
     }
     lastError = result.error || "unknown error";
-    // Only retry on transient errors, not user errors
-    const transient =
-      result.status >= 500 ||
-      /zero-size|ValueError|null|unavailable|timeout/i.test(lastError);
-    if (!transient) break;
-    if (attempt < MAX_ATTEMPTS) {
-      await new Promise((r) => setTimeout(r, 2000));
+  }
+
+  // Native fallback: a Fish Speech bridge voice already has its reference clip
+  // on the LOCAL backend (that's where we fetched the sample from above). When
+  // every cloud OmniVoice Space is paused/unavailable, synthesize the voice
+  // directly through Fish Speech's own /v1/tts instead of failing — same voice,
+  // no Zero-GPU Space required.
+  if (fishSpeechVoiceId) {
+    try {
+      const native = await backendFetch("/v1/tts", {
+        method: "POST",
+        body: JSON.stringify({
+          text: rawText, // Fish Speech handles its own expression tags
+          reference_id: fishSpeechVoiceId,
+          format: "wav",
+        }),
+        timeoutMs: 290_000,
+      });
+      if (native.ok && native.body) {
+        const audio = await native.arrayBuffer();
+        return new Response(audio, {
+          headers: {
+            "Content-Type": native.headers.get("Content-Type") || "audio/wav",
+            "Content-Length": String(audio.byteLength),
+            "Content-Disposition": `inline; filename="omnivoice-${Date.now()}.wav"`,
+            "X-Generator": "fish-speech-native",
+            "X-Language": language,
+            "X-Mode": "clone",
+            "X-Space": "native-fallback",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      lastError = `${lastError}; native Fish Speech fallback also failed (${native.status})`;
+    } catch (err) {
+      lastError = `${lastError}; native Fish Speech fallback errored: ${String(err)}`;
     }
   }
 
-  // All attempts failed — return the last error with guidance.
-  const guidance = isPublicSpace
-    ? " — The free HF Space on Zero-GPU is unstable. Duplicate the Space with " +
-      "paid hardware and set OMNIVOICE_SPACE_URL + HF_TOKEN in your env vars."
-    : " — Your custom Space responded with an error. Check the Space logs " +
-      "at huggingface.co/spaces/<owner>/<name>?logs=container.";
-  return jsonError(502, lastError + guidance);
+  return jsonError(
+    502,
+    lastError +
+      " — All OmniVoice Spaces are currently unavailable (Zero-GPU Spaces pause " +
+      "unpredictably). Try again shortly, or set OMNIVOICE_SPACE_URL to a running " +
+      "Space (+ HF_TOKEN if private).",
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -557,11 +594,14 @@ function clampFloat(v: unknown, min: number, max: number, def: number): number {
  * mode — never via instruct.
  */
 function parseExpressions(text: string): { cleanText: string } {
-  // Pause tags → punctuation (OmniVoice reads these as real pauses)
+  // Pause tags → punctuation. OmniVoice has no tag vocabulary; it pauses on
+  // punctuation, so we map the tags to the punctuation that pauses hardest:
+  // ellipsis (long) > period (medium) > comma (short). Also accept the bare
+  // word "pause" in brackets and a few synonyms.
   let s = text
-    .replace(/\[\s*LONG\s+PAUSE\s*\]/gi, " — ")
-    .replace(/\[\s*MEDIUM\s+PAUSE\s*\]/gi, ". ")
-    .replace(/\[\s*SHORT\s+PAUSE\s*\]/gi, ", ");
+    .replace(/\[\s*(LONG\s+PAUSE|PAUSE\s+LONG)\s*\]/gi, " … ")
+    .replace(/\[\s*(MEDIUM\s+PAUSE|PAUSE)\s*\]/gi, ". ")
+    .replace(/\[\s*(SHORT\s+PAUSE|PAUSE\s+SHORT|BREATH)\s*\]/gi, ", ");
 
   // Any other bracketed token (emotion tags, stage directions, lowercased
   // "[giggles]", etc.) — drop it silently. Leaving them in would make the

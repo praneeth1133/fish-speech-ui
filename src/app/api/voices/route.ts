@@ -1,11 +1,21 @@
 import { backendFetch } from "../_lib/backend";
 import { VOICE_NAME_MAP, getLanguageFromId } from "@/lib/voice-names";
 
+/** Absolute origin for building preview URLs (works behind Vercel/Tailscale/LAN). */
+function originOf(request: Request): string {
+  const h = request.headers;
+  const proto = (h.get("x-forwarded-proto") || "").split(",")[0].trim() || "http";
+  const host = h.get("x-forwarded-host") || h.get("host") || "";
+  return host ? `${proto}://${host}` : "";
+}
+
 /**
- * GET — list reference voices from the Fish Speech backend (msgpack response),
- * enrich them with display metadata, and return as JSON.
+ * GET — list reference voices from the Fish Speech backend (includes every
+ * voice cloned/generated on the server, not just built-ins), enrich them with
+ * display metadata, and return as JSON.
  */
-export async function GET() {
+export async function GET(request: Request) {
+  const origin = originOf(request);
   let referenceIds: string[] = [];
   const mtimes: Record<string, number> = {};
   try {
@@ -39,11 +49,22 @@ export async function GET() {
     console.error("Failed to list references:", err);
   }
 
+  // PRIVACY: "Family Voices" are parent recordings, registered with ids that
+  // start with "family-". They are PRIVATE and must never appear in the public
+  // voice catalog. Filter them out of the list here. (TTS with a family id still
+  // works — /api/tts does not filter — and /api/voice-preview blocks them too.)
+  referenceIds = referenceIds.filter((refId) => !refId.startsWith("family-"));
+
   const voices = referenceIds.map((refId) => {
     const info = VOICE_NAME_MAP[refId];
     const lang = getLanguageFromId(refId);
+    const previewPath = `/api/voice-preview/${refId}`;
     return {
+      // `id` keeps the "ref:" prefix for the browser UI's internal use; the TTS
+      // route accepts it either way. For machine callers, `reference_id` below
+      // is the canonical bare value — pass that back as reference_id/voiceId.
       id: `ref:${refId}`,
+      reference_id: refId,
       name: refId,
       displayName: info?.displayName || refId,
       language: info?.language || lang,
@@ -56,8 +77,10 @@ export async function GET() {
       ageBucket: info?.ageBucket || "adult",
       age: info?.age ?? null,
       source: info?.source || "fish-speech-builtin",
-      previewUrl: `/api/voice-preview/${refId}`,
-      description: "",
+      // Absolute when we can resolve the origin (preferred for machine callers);
+      // falls back to a relative path if no Host header is present.
+      previewUrl: origin ? `${origin}${previewPath}` : previewPath,
+      description: info?.tagline || "",
       reference_text: "",
       is_backend_ref: true,
       mtime: mtimes[refId] || 0,

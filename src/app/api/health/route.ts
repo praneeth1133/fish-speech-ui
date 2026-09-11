@@ -13,9 +13,12 @@ export async function GET() {
   };
 
   try {
+    // Keep this well under 5s so a pre-flight check that treats a timeout as
+    // "offline" never blocks: /v1/health returns instantly (it doesn't touch
+    // the GPU), so 4s is generous even when a generation is in flight.
     const res = await backendFetch("/v1/health", {
       method: "GET",
-      timeoutMs: 5_000,
+      timeoutMs: 4_000,
     });
 
     if (!res.ok) {

@@ -20,24 +20,53 @@ export interface ConcatOptions {
    */
   normalizeVolume?: boolean;
   /**
-   * Target RMS amplitude in linear [0, 1]. ~0.1 is around -20 dBFS, a safe
-   * speech level that leaves ~20 dB of headroom before clipping. Lower = quieter.
+   * Target RMS amplitude in linear [0, 1], measured over voiced frames (see
+   * computeRms). ~0.16 is about -16 dBFS of speech, which lands typical peaks
+   * near 0.8 — loud enough to sound normal, with headroom before the limiter.
+   * Lower = quieter.
    */
   targetRms?: number;
 }
 
-/** Compute the RMS (root-mean-square) amplitude of a mono buffer. */
+/**
+ * Compute the RMS (root-mean-square) amplitude of the *voiced* part of a mono
+ * buffer.
+ *
+ * Plain whole-buffer RMS is a poor loudness estimate for speech: it counts
+ * pauses as signal, so a segment with more silence measures quieter and then
+ * gets over-boosted by the normalizer. Chunks of one story routinely differ in
+ * pause density, which is exactly when that error is audible. Instead we take
+ * short frames, drop the ones that are clearly silence, and average what's
+ * left — a much steadier estimate of how loud the speech actually sounds.
+ */
 function computeRms(samples: Float32Array): number {
   if (samples.length === 0) return 0;
+
+  const WINDOW = 1024; // ~21 ms at 48 kHz — shorter than a syllable
+  const frames: number[] = [];
+  let peak = 0;
+  for (let i = 0; i + WINDOW <= samples.length; i += WINDOW) {
+    let sumSquares = 0;
+    for (let j = i; j < i + WINDOW; j++) {
+      const v = samples[j];
+      sumSquares += v * v;
+    }
+    const rms = Math.sqrt(sumSquares / WINDOW);
+    frames.push(rms);
+    if (rms > peak) peak = rms;
+  }
+  if (frames.length === 0 || peak === 0) return 0;
+
+  // Anything below 10% of the loudest frame is a pause or room tone, not speech.
+  const floor = peak * 0.1;
   let sumSquares = 0;
-  // Sparse sample: scanning every 4th frame is plenty accurate and ~4× faster
-  const step = 4;
   let counted = 0;
-  for (let i = 0; i < samples.length; i += step) {
-    const v = samples[i];
-    sumSquares += v * v;
+  for (const f of frames) {
+    if (f < floor) continue;
+    sumSquares += f * f;
     counted++;
   }
+  if (counted === 0) return 0;
   return Math.sqrt(sumSquares / counted);
 }
 
@@ -95,7 +124,7 @@ export async function concatAudioBlobs(
     // is dramatically louder/quieter than the others.
     const normalize = options.normalizeVolume ?? true;
     if (normalize) {
-      const targetRms = options.targetRms ?? 0.1;
+      const targetRms = options.targetRms ?? 0.16;
       for (const seg of monoFloats) {
         const rms = computeRms(seg);
         if (rms < 1e-5) continue; // near silence — skip

@@ -1,15 +1,16 @@
 import type { Metadata } from "next";
-import { Inter, JetBrains_Mono } from "next/font/google";
+import { Lexend, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
-import { Sidebar } from "@/components/sidebar";
+import { AppShell } from "@/components/app-shell";
+import { AmbientBackground } from "@/components/ambient-background";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { QueueProvider } from "@/components/queue-provider";
-import { CharacterAssignment } from "@/components/character-assignment";
 import { ThemeProvider } from "@/components/theme-provider";
 
-const inter = Inter({
-  variable: "--font-inter",
+// Lexend is designed to reduce visual stress and reading fatigue — easier on
+// the eyes for a text-heavy TTS studio than a default UI sans.
+const lexend = Lexend({
+  variable: "--font-lexend",
   subsets: ["latin"],
   display: "swap",
 });
@@ -33,10 +34,12 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${inter.variable} ${jetbrainsMono.variable} h-full antialiased`}
+      className={`${lexend.variable} ${jetbrainsMono.variable} h-full antialiased`}
       suppressHydrationWarning
     >
-      <body className="h-screen flex overflow-hidden font-sans bg-background text-foreground" suppressHydrationWarning>
+      {/* No bg-* here on purpose: the <AmbientBackground /> + --canvas provide the
+          backdrop, and any translucent body colour would veil them. */}
+      <body className="h-screen flex overflow-hidden font-sans text-foreground" suppressHydrationWarning>
         <ThemeProvider
           attribute="class"
           defaultTheme="dark"
@@ -44,12 +47,8 @@ export default function RootLayout({
           disableTransitionOnChange={false}
         >
           <TooltipProvider>
-            <Sidebar />
-            <main className="flex-1 flex min-h-0 min-w-0 overflow-hidden pt-[52px] lg:pt-0">
-              {children}
-            </main>
-            <QueueProvider />
-            <CharacterAssignment />
+            <AmbientBackground />
+            <AppShell>{children}</AppShell>
             <Toaster />
           </TooltipProvider>
         </ThemeProvider>

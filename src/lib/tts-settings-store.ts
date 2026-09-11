@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { useQueueStore } from "./queue-store";
 import { toast } from "sonner";
+import { isElevenLabsVoice } from "./elevenlabs-voices";
+import { uuid } from "./uuid";
 import type { EnrichedVoice } from "@/components/voice-card";
 
 /**
@@ -54,11 +56,12 @@ export interface CharacterVoiceAssignment {
  * - "indic-parler": Indic Parler-TTS (Telugu) — description-based Telugu voices.
  *   Talks to /api/v1/telugu/tts and only accepts Telugu voices.
  */
-export type EngineId = "fish-speech" | "indic-parler";
+export type EngineId = "fish-speech" | "indic-parler" | "elevenlabs";
 
 export const ENGINE_LABELS: Record<EngineId, string> = {
   "fish-speech": "Fish Speech S2 Pro",
   "indic-parler": "Indic Parler-TTS (Telugu)",
+  elevenlabs: "ElevenLabs (cloud)",
 };
 
 interface TTSSettingsStore {
@@ -116,7 +119,11 @@ interface TTSSettingsStore {
 function readStoredEngine(): EngineId {
   if (typeof localStorage === "undefined") return "fish-speech";
   const v = localStorage.getItem("tts-engine");
-  return v === "indic-parler" ? "indic-parler" : "fish-speech";
+  // "indic-parler" (Telugu) is disabled — its backend model is broken
+  // (parler_tts / transformers version conflict + can't fit on GPU). Fish
+  // Speech reads Telugu fine, so anyone stuck on it is migrated to Fish.
+  if (v === "elevenlabs") return v;
+  return "fish-speech";
 }
 
 export const useTTSSettingsStore = create<TTSSettingsStore>((set, get) => ({
@@ -130,15 +137,21 @@ export const useTTSSettingsStore = create<TTSSettingsStore>((set, get) => ({
     } catch {
       /* storage disabled — fine */
     }
-    // Switching engines invalidates the current voice unless it's compatible
-    // (Telugu voices are `te-*`; Fish Speech covers everything else).
+    // Switching engines invalidates the current voice unless it's compatible:
+    // - indic-parler: only Telugu (`te-*`) voices
+    // - elevenlabs:   only voices with an ElevenLabs mapping (`el-*`)
+    // - fish-speech:  everything except Telugu
     const st = get();
-    if (st.selectedVoiceData) {
+    const v = st.selectedVoiceData;
+    if (v) {
       const isTeluguVoice =
-        st.selectedVoiceData.name?.startsWith("te-") ||
-        (st.selectedVoiceData.language || "").toLowerCase() === "telugu";
-      const wantsTelugu = e === "indic-parler";
-      if (isTeluguVoice !== wantsTelugu) {
+        v.name?.startsWith("te-") ||
+        (v.language || "").toLowerCase() === "telugu";
+      let compatible: boolean;
+      if (e === "indic-parler") compatible = !!isTeluguVoice;
+      else if (e === "elevenlabs") compatible = isElevenLabsVoice(v.name);
+      else compatible = !isTeluguVoice;
+      if (!compatible) {
         // Drop the voice so the user is forced to pick a compatible one.
         set({ selectedVoice: "default", selectedVoiceData: null });
       }
@@ -264,7 +277,7 @@ export const useTTSSettingsStore = create<TTSSettingsStore>((set, get) => ({
     const state = get();
     if (!state.segments || state.segments.length === 0) return;
 
-    const batch_id = crypto.randomUUID();
+    const batch_id = uuid();
     const total = state.segments.length;
 
     // Derive a batch title from the first several words of the source text so
@@ -346,12 +359,27 @@ export const useTTSSettingsStore = create<TTSSettingsStore>((set, get) => ({
       // For splitting we still work on the raw (tagged) text so each chunk
       // keeps its own tags intact — we just target ~1 minute per chunk.
       const MAX_SINGLE_REQUEST_CHARS = 1500; // hard ceiling on raw text
-      const SPEECH_CHAR_BUDGET = 800;         // ~1 min of audio
+      // Keep each request SHORT so it stays in Fish's fast regime and finishes
+      // well under the queue's ~310s timeout. A single LONG request degrades
+      // badly — Fish slows to <1 tok/s as the context grows — and then the
+      // browser aborts it as "timed out" even though the backend is still
+      // working. So we split sooner into smaller chunks: each is a fresh, fast
+      // request (~30s of audio) and the results are merged back into one file.
+      const SPEECH_CHAR_BUDGET = 400;         // ~30s of audio per chunk
       const speechLen = stripTagsForLengthEstimate(fullText).length;
       const shouldSplit =
         speechLen > SPEECH_CHAR_BUDGET || fullText.length > MAX_SINGLE_REQUEST_CHARS;
+      // Measured on the RTX 5060 Ti backend: generation runs at ~4x realtime
+      // (a 528-char request produced 35s of audio in ~150s, repeatably). The
+      // gateway gives us 290s, and that budget ALSO has to absorb time spent
+      // waiting on the backend's TTS lock, since the single GPU serializes
+      // every request. A 560-char chunk therefore burned half the budget
+      // before it even started, and any queued sibling pushed it over — which
+      // is how batches ended up with failed segments and never merged.
+      // ~420 chars ≈ 110s of generation leaves ~2.5x headroom.
+      const CHUNK_TARGET_CHARS = 420;
       const chunks = shouldSplit
-        ? chunkTextBySentence(fullText, Math.min(MAX_SINGLE_REQUEST_CHARS, Math.max(SPEECH_CHAR_BUDGET * 1.4, 900)))
+        ? chunkTextBySentence(fullText, Math.min(MAX_SINGLE_REQUEST_CHARS, CHUNK_TARGET_CHARS))
         : [fullText];
 
       if (chunks.length === 1) {
@@ -373,7 +401,7 @@ export const useTTSSettingsStore = create<TTSSettingsStore>((set, get) => ({
       } else {
         // Long text: queue each chunk as part of a single batch that the
         // queue-provider will auto-merge into one history entry.
-        const batch_id = crypto.randomUUID();
+        const batch_id = uuid();
         const batch_title = deriveStoryTitle(fullText, null);
         chunks.forEach((chunk, i) => {
           useQueueStore.getState().addJob({
@@ -391,7 +419,12 @@ export const useTTSSettingsStore = create<TTSSettingsStore>((set, get) => ({
             batch_order: i,
             batch_size: chunks.length,
             batch_title,
-            batch_normalize: false, // same voice for every chunk — no leveling needed
+            // Level the chunks. "Same voice, so no leveling needed" turned out
+            // to be wrong: Fish's absolute output level varies run-to-run even
+            // for one reference, and a measured story came back with an 8.7 dB
+            // (2.7x) jump at the chunk seam — the story audibly changes volume
+            // halfway through.
+            batch_normalize: true,
           });
         });
         toast.success(`Split into ${chunks.length} chunks`, {

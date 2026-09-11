@@ -7,7 +7,9 @@ import {
   Mic,
   Library,
   Clock,
+  HardDrive,
   Key,
+  BookOpen,
   Settings,
   Activity,
   Fish,
@@ -17,19 +19,28 @@ import {
   X,
   Globe2,
   Phone,
+  FileText,
+  Clapperboard,
+  Sparkles,
 } from "lucide-react";
 import { useQueueStore } from "@/lib/queue-store";
 import { useBackendStatus } from "@/lib/use-backend-status";
+import { StartBackendButton } from "@/components/start-backend-button";
 import { useTheme } from "next-themes";
 import { useEffect, useState } from "react";
 
 const navItems = [
   { href: "/", label: "Text to Speech", icon: Mic },
   { href: "/omnivoice", label: "OmniVoice (600+)", icon: Globe2 },
+  { href: "/dramabox", label: "DramaBox", icon: Clapperboard },
+  { href: "/audio8", label: "Audio8", icon: Sparkles },
   { href: "/agent", label: "Voice Agent", icon: Phone },
+  { href: "/ask", label: "Ask Docs", icon: FileText },
   { href: "/voices", label: "Voice Library", icon: Library },
   { href: "/history", label: "History", icon: Clock },
+  { href: "/library", label: "Library", icon: HardDrive },
   { href: "/api-keys", label: "API Keys", icon: Key },
+  { href: "/api-docs", label: "API Docs", icon: BookOpen },
   { href: "/settings", label: "Settings", icon: Settings },
 ];
 
@@ -41,7 +52,7 @@ export function Sidebar() {
   const { setTheme, resolvedTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const backendStatus = useBackendStatus();
+  const { status: backendStatus, recheck } = useBackendStatus();
 
   useEffect(() => setMounted(true), []);
   // Close mobile menu on route change
@@ -54,8 +65,11 @@ export function Sidebar() {
       {/* Logo */}
       <div className="flex items-center justify-between px-5 py-5">
         <div className="flex items-center gap-3">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sidebar-accent">
-            <Fish className="h-4 w-4 text-sidebar-accent-foreground" />
+          <div
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-white shadow-sm"
+            style={{ backgroundImage: "var(--nm-grad)" }}
+          >
+            <Fish className="h-4 w-4" />
           </div>
           <div>
             <h1 className="text-sm font-semibold text-sidebar-foreground">Fish Speech</h1>
@@ -84,8 +98,8 @@ export function Sidebar() {
               className={cn(
                 "flex items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] font-medium transition-colors",
                 isActive
-                  ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                  : "text-muted-foreground hover:bg-sidebar-accent/50 hover:text-sidebar-foreground"
+                  ? "bg-primary/12 text-primary font-semibold [&_svg]:text-primary"
+                  : "text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-foreground"
               )}
             >
               <item.icon className="h-4 w-4" />
@@ -144,6 +158,11 @@ export function Sidebar() {
             )}
           </span>
         </div>
+
+        {/* When the backend is offline, offer to start it (local/Wi-Fi portal only). */}
+        {backendStatus === "disconnected" && (
+          <StartBackendButton onOnline={recheck} />
+        )}
       </div>
     </>
   );

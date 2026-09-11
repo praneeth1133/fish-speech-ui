@@ -8,6 +8,7 @@ import { type EnrichedVoice } from "./voice-card";
 import { VoiceRow } from "./voice-row";
 import { LANGUAGES } from "@/lib/voice-names";
 import { useFavoritesStore } from "@/lib/favorites-store";
+import { isElevenLabsVoice } from "@/lib/elevenlabs-voices";
 import { Heart } from "lucide-react";
 
 const GENDER_OPTIONS = ["all", "male", "female"] as const;
@@ -17,9 +18,10 @@ interface VoicePickerProps {
   onSelectVoice: (voiceId: string) => void;
   showDefaultVoice?: boolean;
   /** When set, only show voices compatible with that engine. Main TTS page
-   * uses this to hide Fish Speech voices from Telugu mode and vice versa.
+   * uses this to hide Fish Speech voices from Telugu mode and vice versa, and
+   * to show only ElevenLabs (el-*) voices in ElevenLabs mode.
    * OmniVoice has its own picker on /omnivoice and ignores this prop. */
-  engineFilter?: "fish-speech" | "indic-parler";
+  engineFilter?: "fish-speech" | "indic-parler" | "elevenlabs";
 }
 
 export function VoicePicker({
@@ -55,15 +57,18 @@ export function VoicePicker({
       .filter((v) => {
         if (!v.is_backend_ref) return false;
 
-        // Engine scope — Telugu voices only for Indic Parler, everything
-        // non-Telugu for Fish Speech. `te-*` is the reliable marker; some
-        // voices also carry language: "telugu" metadata.
+        // Engine scope — Telugu voices only for Indic Parler, ElevenLabs
+        // (el-*) voices only for the ElevenLabs engine, everything non-Telugu
+        // for Fish Speech. `te-*` is the reliable Telugu marker; some voices
+        // also carry language: "telugu" metadata.
         if (engineFilter) {
           const isTelugu =
             v.name?.startsWith("te-") ||
             (v.language || "").toLowerCase() === "telugu";
           if (engineFilter === "indic-parler" && !isTelugu) return false;
           if (engineFilter === "fish-speech" && isTelugu) return false;
+          if (engineFilter === "elevenlabs" && !isElevenLabsVoice(v.name))
+            return false;
         }
 
         const matchesSearch =

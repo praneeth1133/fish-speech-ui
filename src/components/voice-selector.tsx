@@ -99,12 +99,18 @@ export function VoiceSelector() {
         >
           <SheetHeader className="px-5 pt-5 pb-3">
             <SheetTitle>
-              {engine === "indic-parler" ? "Telugu Voices" : "Voice Library"}
+              {engine === "indic-parler"
+                ? "Telugu Voices"
+                : engine === "elevenlabs"
+                  ? "ElevenLabs Voices"
+                  : "Voice Library"}
             </SheetTitle>
             <SheetDescription>
               {engine === "indic-parler"
                 ? "Indic Parler-TTS voices for Telugu generation only."
-                : "All 173+ Fish Speech reference voices."}
+                : engine === "elevenlabs"
+                  ? "Original ElevenLabs cloud voices (el-*). Requires a paid ElevenLabs plan."
+                  : "All 173+ Fish Speech reference voices."}
             </SheetDescription>
           </SheetHeader>
           <div className="px-5 pb-5 overflow-y-auto flex-1">

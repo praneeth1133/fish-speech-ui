@@ -4,11 +4,13 @@ import { useEffect, useRef } from "react";
 import { useQueueStore, type QueueJob } from "@/lib/queue-store";
 import {
   addHistoryItem,
+  deleteHistoryItem,
   getHistoryAudioUrl,
   getHistoryItem,
 } from "@/lib/idb";
 import { concatAudioBlobs } from "@/lib/wav-concat";
 import { makeDownloadName } from "@/lib/download-name";
+import { uuid } from "@/lib/uuid";
 import { toast } from "sonner";
 
 /**
@@ -26,6 +28,8 @@ export function QueueProvider() {
   const prevJobsRef = useRef<QueueJob[]>([]);
   /** Track batch_ids that have already been concatenated to avoid re-doing work */
   const concatenatedBatchesRef = useRef<Set<string>>(new Set());
+  /** Batches we've already warned about so the toast doesn't re-fire on every render */
+  const warnedBatchesRef = useRef<Set<string>>(new Set());
 
   // Mount-only setup: reset stale + ask for notification permission
   useEffect(() => {
@@ -41,10 +45,30 @@ export function QueueProvider() {
   // Whenever jobs change, try to start the next one (the store guards against double-start)
   useEffect(() => {
     if (processing) return;
-    const hasPending = jobs.some((j) => j.status === "pending");
-    if (hasPending) {
+    const pending = jobs.filter((j) => j.status === "pending");
+    if (pending.length === 0) return;
+
+    const now = Date.now();
+    const anyDue = pending.some(
+      (j) => !j.retry_at || Date.parse(j.retry_at) <= now
+    );
+    if (anyDue) {
       processNext();
+      return;
     }
+
+    // Everything pending is serving a retry backoff. Nothing will change the
+    // jobs array while we wait, so schedule our own wake-up for the moment the
+    // earliest one comes due — otherwise the queue would stall silently.
+    const earliest = Math.min(
+      ...pending.map((j) => Date.parse(j.retry_at as string))
+    );
+    if (!isFinite(earliest)) return;
+    const timer = setTimeout(
+      () => processNext(),
+      Math.max(250, earliest - now + 50)
+    );
+    return () => clearTimeout(timer);
   }, [jobs, processing, processNext]);
 
   // Detect transitions and fire notifications
@@ -136,7 +160,47 @@ export function QueueProvider() {
         batchJobs.length === size &&
         batchJobs.every((j) => j.status === "completed" && j.history_id);
 
-      if (!allDone) continue;
+      if (!allDone) {
+        // A batch that has stopped moving but never completed is the failure
+        // the user actually feels: the combined file never appears, and the
+        // only audio left behind is a handful of disconnected segments that
+        // don't match the text they typed. Auto-retry has already been spent
+        // by this point, so surface it loudly with a one-click recovery
+        // instead of failing silently.
+        const settled = batchJobs.every(
+          (j) => j.status === "completed" || j.status === "failed"
+        );
+        const failed = batchJobs.filter((j) => j.status === "failed");
+        const missing = size - batchJobs.length;
+        if (settled && failed.length > 0 && !warnedBatchesRef.current.has(batchId)) {
+          warnedBatchesRef.current.add(batchId);
+          toast.error(
+            `${failed.length} of ${size} segments failed — combined audio not created`,
+            {
+              description:
+                "The finished segments alone won't match your full text. Retry the failed segments to complete the file.",
+              duration: 30000,
+              action: {
+                label: "Retry failed",
+                onClick: () => {
+                  warnedBatchesRef.current.delete(batchId);
+                  useQueueStore.getState().retryBatchFailures(batchId);
+                },
+              },
+            }
+          );
+        } else if (settled && missing > 0 && !warnedBatchesRef.current.has(batchId)) {
+          // Some segments were purged from the queue entirely (old builds
+          // dropped them after 30 minutes) — the batch can never merge.
+          warnedBatchesRef.current.add(batchId);
+          toast.error(`Incomplete batch — ${missing} segment(s) are missing`, {
+            description:
+              "This batch can no longer be combined. Re-generate the text to get one complete audio file.",
+            duration: 20000,
+          });
+        }
+        continue;
+      }
 
       // Mark as in-progress immediately so concurrent renders don't double-run
       concatenatedBatchesRef.current.add(batchId);
@@ -175,7 +239,7 @@ export function QueueProvider() {
           const storyTitle = ordered[0]?.batch_title?.trim()
             || `multi-voice-${batchId.slice(0, 8)}`;
 
-          const newId = crypto.randomUUID();
+          const newId = uuid();
           await addHistoryItem({
             id: newId,
             text: combinedText.slice(0, 500),
@@ -186,6 +250,19 @@ export function QueueProvider() {
             created_at: new Date().toISOString(),
             blob: combined,
           });
+
+          // The per-segment entries have served their purpose (they were only
+          // ever storage for the merge). Leaving them in History is actively
+          // misleading: a long story shows up as N near-identical rows plus the
+          // real combined file, and playing one of the fragments sounds like
+          // the app generated something other than the text that was typed.
+          // Now that the combined file is safely written, drop the pieces.
+          await Promise.all(
+            ordered
+              .map((j) => j.history_id)
+              .filter((id): id is string => Boolean(id))
+              .map((id) => deleteHistoryItem(id).catch(() => {}))
+          );
 
           // Record the merged history id so the pipeline view can offer download
           useQueueStore.getState().setBatchResult(batchId, {

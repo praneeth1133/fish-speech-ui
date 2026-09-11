@@ -14,15 +14,17 @@
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { addHistoryItem } from "@/lib/idb";
+import { uuid } from "@/lib/uuid";
 
 /**
  * Which TTS engine to route this job through.
  * - "fish-speech": /api/tts (Fish Speech S2 Pro, multilingual)
  * - "indic-parler": /api/v1/telugu/tts (Indic Parler-TTS, Telugu-only)
+ * - "elevenlabs": /api/v1/elevenlabs/tts (real ElevenLabs cloud voices, el-*)
  * Kept in sync with EngineId in tts-settings-store but declared here so the
  * queue has no dependency on the settings store.
  */
-export type JobEngine = "fish-speech" | "indic-parler";
+export type JobEngine = "fish-speech" | "indic-parler" | "elevenlabs";
 
 export interface QueueJob {
   id: string;
@@ -57,6 +59,42 @@ export interface QueueJob {
   /** When true, merged audio applies RMS normalization across segments so
    * characters speak at comparable loudness. */
   batch_normalize: boolean;
+  /** How many times this job has been attempted. Transient failures (tunnel
+   * blip, GPU busy, gateway timeout) are retried automatically up to
+   * MAX_ATTEMPTS before the job is finally marked "failed". */
+  attempts: number;
+  /** When set, this pending job is waiting out a retry backoff and must not be
+   * picked up until the timestamp has passed. */
+  retry_at: string | null;
+}
+
+/** Attempts per job before we give up and surface a hard failure. */
+export const MAX_ATTEMPTS = 3;
+
+/**
+ * Is this error worth retrying?
+ *
+ * Timeouts, network drops and 5xx/gateway errors are transient — the GPU was
+ * busy behind the server's TTS lock, or the tunnel hiccuped. A 4xx (bad text,
+ * unknown reference) will fail identically forever, so we don't burn time on it.
+ */
+function isRetryable(message: string): boolean {
+  const m = message.toLowerCase();
+  if (m.includes("canceled by user")) return false;
+  return (
+    m.includes("timed out") ||
+    m.includes("timeout") ||
+    m.includes("could not reach") ||
+    m.includes("failed to fetch") ||
+    m.includes("network") ||
+    m.includes("empty audio") ||
+    m.includes("tunnel") ||
+    m.includes("html error page") ||
+    /\bhttp 5\d\d\b/.test(m) ||
+    m.includes("502") ||
+    m.includes("503") ||
+    m.includes("504")
+  );
 }
 
 export interface AddJobParams {
@@ -103,6 +141,8 @@ interface QueueState {
   removeJob: (id: string) => void;
   clearCompleted: () => void;
   retryJob: (id: string) => void;
+  /** Re-queue every failed segment of a batch so the merge can complete. */
+  retryBatchFailures: (batchId: string) => void;
   /** Process the next pending job, if nothing else is in flight. */
   processNext: () => Promise<void>;
   /** Reset any "processing" jobs left over from a previous tab close. */
@@ -111,15 +151,30 @@ interface QueueState {
   setBatchResult: (batchId: string, result: BatchResult) => void;
   /** Drop a batch and all of its jobs from the queue */
   clearBatch: (batchId: string) => void;
+  /** Cancel a single job — aborts the in-flight request if it's live. */
+  cancelJob: (id: string) => void;
+  /** Cancel every still-running/queued segment of a batch. */
+  cancelBatch: (batchId: string) => void;
+  /** Abort anything in flight and empty the entire queue. */
+  clearAll: () => void;
 }
 
 function genId(): string {
-  return crypto.randomUUID();
+  return uuid();
 }
 
 function nowIso(): string {
   return new Date().toISOString();
 }
+
+// --- In-flight request tracking (single job at a time) ---------------------
+// Lets cancelJob/cancelBatch abort the live fetch. Kept module-level (not in
+// the persisted store) because AbortControllers aren't serializable.
+let activeController: AbortController | null = null;
+let activeJobId: string | null = null;
+// Job ids the user explicitly canceled, so processNext's catch reports
+// "Canceled by user" instead of the generic timeout/abort message.
+const canceledJobIds = new Set<string>();
 
 export const useQueueStore = create<QueueState>()(
   persist(
@@ -146,6 +201,80 @@ export const useQueueStore = create<QueueState>()(
             version: s.version + 1,
           };
         });
+      },
+
+      cancelJob: (id) => {
+        const job = get().jobs.find((j) => j.id === id);
+        if (!job) return;
+        // A batch segment → cancel the whole batch so siblings don't keep going.
+        if (job.batch_id) {
+          get().cancelBatch(job.batch_id);
+          return;
+        }
+        if (job.status !== "pending" && job.status !== "processing") return;
+        canceledJobIds.add(id);
+        if (activeJobId === id && activeController) {
+          try {
+            activeController.abort();
+          } catch {
+            /* already settled */
+          }
+        }
+        set((s) => ({
+          jobs: s.jobs.map((j) =>
+            j.id === id
+              ? { ...j, status: "failed", error: "Canceled by user", completed_at: nowIso() }
+              : j
+          ),
+          version: s.version + 1,
+        }));
+      },
+
+      cancelBatch: (batchId) => {
+        const targets = get().jobs.filter(
+          (j) =>
+            j.batch_id === batchId &&
+            (j.status === "pending" || j.status === "processing"),
+        );
+        if (targets.length === 0) return;
+        for (const t of targets) {
+          canceledJobIds.add(t.id);
+          if (activeJobId === t.id && activeController) {
+            try {
+              activeController.abort();
+            } catch {
+              /* already settled */
+            }
+          }
+        }
+        set((s) => ({
+          jobs: s.jobs.map((j) =>
+            j.batch_id === batchId &&
+            (j.status === "pending" || j.status === "processing")
+              ? { ...j, status: "failed", error: "Canceled by user", completed_at: nowIso() }
+              : j
+          ),
+          version: s.version + 1,
+        }));
+      },
+
+      clearAll: () => {
+        if (activeController) {
+          try {
+            activeController.abort();
+          } catch {
+            /* already settled */
+          }
+        }
+        activeController = null;
+        activeJobId = null;
+        canceledJobIds.clear();
+        set((s) => ({
+          jobs: [],
+          batchResults: {},
+          processing: false,
+          version: s.version + 1,
+        }));
       },
 
       addJob: (params) => {
@@ -178,6 +307,8 @@ export const useQueueStore = create<QueueState>()(
           character: params.character || null,
           batch_title: params.batch_title || null,
           batch_normalize: params.batch_normalize ?? true,
+          attempts: 0,
+          retry_at: null,
         };
         set((s) => ({ jobs: [...s.jobs, job], version: s.version + 1 }));
         return job;
@@ -208,6 +339,28 @@ export const useQueueStore = create<QueueState>()(
                   started_at: null,
                   completed_at: null,
                   history_id: null,
+                  attempts: 0,
+                  retry_at: null,
+                }
+              : j
+          ),
+          version: s.version + 1,
+        }));
+      },
+
+      retryBatchFailures: (batchId) => {
+        set((s) => ({
+          jobs: s.jobs.map((j) =>
+            j.batch_id === batchId && j.status === "failed"
+              ? {
+                  ...j,
+                  status: "pending",
+                  error: null,
+                  started_at: null,
+                  completed_at: null,
+                  history_id: null,
+                  attempts: 0,
+                  retry_at: null,
                 }
               : j
           ),
@@ -222,14 +375,22 @@ export const useQueueStore = create<QueueState>()(
         // - Very old pending/processing jobs are PURGED from the queue
         //   entirely. They'd otherwise try to re-hit the backend with stale
         //   settings and produce a "fetch failed" toast the user can't stop.
-        const STALE_MS = 30 * 60 * 1000; // 30 minutes
+        const STALE_MS = 30 * 60 * 1000; // 30 minutes for a standalone job
+        // A long story is split into many segments that generate one-at-a-time
+        // at roughly 4x realtime, so a legitimate batch can easily run past the
+        // 30-minute solo window. Purging one member of a batch strands the rest
+        // forever: the merge step requires every segment, so the user ends up
+        // with fragments and no combined file. Give batches a much longer
+        // window so they survive a tab reload mid-run.
+        const BATCH_STALE_MS = 12 * 60 * 60 * 1000; // 12 hours
         const now = Date.now();
         set((s) => {
           let changed = false;
           const jobs: QueueJob[] = [];
           for (const j of s.jobs) {
             const createdMs = Date.parse(j.created_at);
-            const isOld = isFinite(createdMs) && now - createdMs > STALE_MS;
+            const limit = j.batch_id ? BATCH_STALE_MS : STALE_MS;
+            const isOld = isFinite(createdMs) && now - createdMs > limit;
             if (isOld && (j.status === "pending" || j.status === "processing")) {
               // Drop stale in-flight jobs so they don't auto-resume
               changed = true;
@@ -237,7 +398,12 @@ export const useQueueStore = create<QueueState>()(
             }
             if (j.status === "processing") {
               changed = true;
-              jobs.push({ ...j, status: "pending", started_at: null });
+              // Resume immediately — a backoff from the previous session is
+              // meaningless now.
+              jobs.push({ ...j, status: "pending", started_at: null, retry_at: null });
+            } else if (j.status === "pending" && j.retry_at) {
+              changed = true;
+              jobs.push({ ...j, retry_at: null });
             } else {
               jobs.push(j);
             }
@@ -249,7 +415,14 @@ export const useQueueStore = create<QueueState>()(
 
       processNext: async () => {
         if (get().processing) return;
-        const next = get().jobs.find((j) => j.status === "pending");
+        // Skip jobs still serving a retry backoff — queue-provider re-kicks us
+        // when the earliest one comes due.
+        const nowMs = Date.now();
+        const next = get().jobs.find(
+          (j) =>
+            j.status === "pending" &&
+            (!j.retry_at || Date.parse(j.retry_at) <= nowMs)
+        );
         if (!next) return;
 
         // Mark in-flight + processing
@@ -262,6 +435,11 @@ export const useQueueStore = create<QueueState>()(
           ),
           version: s.version + 1,
         }));
+
+        // Declared out here so the catch below can see it: a 5xx often carries
+        // a clean message ("Failed to generate speech") that no text pattern
+        // would flag as retryable, but the status code says it's transient.
+        let httpStatus = 0;
 
         try {
           const settings = next.settings ? JSON.parse(next.settings) : {};
@@ -283,6 +461,15 @@ export const useQueueStore = create<QueueState>()(
               max_new_tokens: settings.max_new_tokens,
               chunk_length: settings.chunk_length,
             };
+          } else if (jobEngine === "elevenlabs") {
+            // Real ElevenLabs cloud voice. voice_id holds the el-* ref id;
+            // the route maps it to the ElevenLabs voice_id. Output is MP3.
+            endpoint = "/api/v1/elevenlabs/tts";
+            body = {
+              text: next.text,
+              voice: next.voice_id || undefined,
+              format: "mp3",
+            };
           } else {
             body = {
               text: next.text,
@@ -290,6 +477,15 @@ export const useQueueStore = create<QueueState>()(
               ...settings,
             };
             if (next.voice_id) body.reference_id = next.voice_id;
+            // Cache the reference-audio encoding on the backend so it's
+            // encoded once and reused, instead of re-encoded on every request
+            // (Fish reference_loader.load_by_id). For a long story split into
+            // many same-voice chunks this skips the VQGAN encode per chunk —
+            // faster, and the identical conditioning keeps the voice steadier
+            // across chunks. Encoding is deterministic, so there's no quality
+            // change vs "off", only the saved recompute. Harmless for the
+            // default voice (nothing to cache).
+            body.use_memory_cache = "on";
           }
 
           // Per-job timeout — if the backend tunnel is hung we'd rather see a
@@ -298,6 +494,8 @@ export const useQueueStore = create<QueueState>()(
           // maxDuration (300 s via Fluid Compute) + a small buffer so we
           // never abort earlier than the server would.
           const controller = new AbortController();
+          activeController = controller;
+          activeJobId = next.id;
           const timer = setTimeout(() => controller.abort(), 310_000);
           let res: Response;
           try {
@@ -323,6 +521,7 @@ export const useQueueStore = create<QueueState>()(
           clearTimeout(timer);
 
           if (!res.ok) {
+            httpStatus = res.status;
             let errorMessage = `HTTP ${res.status}`;
             try {
               const errBody = await res.json();
@@ -376,8 +575,48 @@ export const useQueueStore = create<QueueState>()(
             version: s.version + 1,
           }));
         } catch (err) {
-          const message =
-            err instanceof Error ? err.message : "Unknown error during generation";
+          // If the user canceled this job, prefer a clear "Canceled" label over
+          // the raw abort/timeout error.
+          const wasCanceled = canceledJobIds.delete(next.id);
+          const message = wasCanceled
+            ? "Canceled by user"
+            : err instanceof Error
+              ? err.message
+              : "Unknown error during generation";
+
+          // Auto-retry transient failures. Generation on a single consumer GPU
+          // is serialized behind the backend's TTS lock, so a busy moment can
+          // push one segment past the gateway timeout while everything is
+          // perfectly healthy. Retrying instead of hard-failing is the
+          // difference between a long story finishing and the user being left
+          // with a half-generated batch that never merges.
+          const attempts = (next.attempts ?? 0) + 1;
+          const willRetry =
+            !wasCanceled &&
+            attempts < MAX_ATTEMPTS &&
+            (isRetryable(message) || httpStatus >= 500);
+
+          if (willRetry) {
+            const backoffMs = attempts === 1 ? 3_000 : 12_000;
+            set((s) => ({
+              processing: false,
+              jobs: s.jobs.map((j) =>
+                j.id === next.id
+                  ? {
+                      ...j,
+                      status: "pending",
+                      attempts,
+                      retry_at: new Date(Date.now() + backoffMs).toISOString(),
+                      started_at: null,
+                      error: `Attempt ${attempts} of ${MAX_ATTEMPTS} failed (${message}) — retrying…`,
+                    }
+                  : j
+              ),
+              version: s.version + 1,
+            }));
+            return;
+          }
+
           set((s) => ({
             processing: false,
             jobs: s.jobs.map((j) =>
@@ -385,13 +624,22 @@ export const useQueueStore = create<QueueState>()(
                 ? {
                     ...j,
                     status: "failed",
-                    error: message,
+                    attempts,
+                    retry_at: null,
+                    error:
+                      !wasCanceled && attempts > 1
+                        ? `${message} (after ${attempts} attempts)`
+                        : message,
                     completed_at: nowIso(),
                   }
                 : j
             ),
             version: s.version + 1,
           }));
+        } finally {
+          // Clear in-flight tracking regardless of success/failure/cancel.
+          activeController = null;
+          activeJobId = null;
         }
       },
     }),

@@ -4,6 +4,8 @@
  * the API Keys page can still demonstrate the API and let users copy a token.
  */
 
+import { uuid } from "@/lib/uuid";
+
 export interface ApiKey {
   id: string;
   name: string;
@@ -42,7 +44,7 @@ function generateKey(): string {
 }
 
 function generateId(): string {
-  return crypto.randomUUID();
+  return uuid();
 }
 
 export function listApiKeys(): ApiKey[] {

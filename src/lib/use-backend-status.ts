@@ -9,7 +9,7 @@
  * focus so leaving and returning to the app gives an immediate fresh read.
  */
 
-import { useEffect, useState, useRef } from "react";
+import { useCallback, useEffect, useState, useRef } from "react";
 
 export type BackendStatus = "checking" | "connected" | "disconnected";
 
@@ -18,12 +18,21 @@ interface UseBackendStatusOptions {
   intervalMs?: number;
 }
 
+export interface UseBackendStatusResult {
+  status: BackendStatus;
+  /** Force an immediate re-check (e.g. right after starting the backend). */
+  recheck: () => void;
+}
+
 export function useBackendStatus(
   options: UseBackendStatusOptions = {}
-): BackendStatus {
+): UseBackendStatusResult {
   const { intervalMs = 20_000 } = options;
   const [status, setStatus] = useState<BackendStatus>("checking");
+  const [nonce, setNonce] = useState(0);
   const mountedRef = useRef(false);
+
+  const recheck = useCallback(() => setNonce((n) => n + 1), []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -67,7 +76,7 @@ export function useBackendStatus(
       clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [intervalMs]);
+  }, [intervalMs, nonce]);
 
-  return status;
+  return { status, recheck };
 }

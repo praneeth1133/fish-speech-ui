@@ -27,6 +27,13 @@ export async function GET(
     return Response.json({ error: "Invalid voice ID" }, { status: 400 });
   }
 
+  // PRIVACY: family voices (parent recordings, id "family-…") are private and
+  // must never be served as previews. Return 404 so their existence isn't even
+  // revealed — same response as a nonexistent voice.
+  if (refId.startsWith("family-")) {
+    return Response.json({ error: "Not found" }, { status: 404 });
+  }
+
   // Check for pre-baked static preview first (used for the 75 built-in voices)
   const staticPath = join(process.cwd(), "public", "previews", `${refId}.wav`);
   if (existsSync(staticPath)) {

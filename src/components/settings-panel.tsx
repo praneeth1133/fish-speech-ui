@@ -11,7 +11,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Sparkles, SlidersHorizontal, X, Languages } from "lucide-react";
+import { Sparkles, SlidersHorizontal, X, Languages, Cloud } from "lucide-react";
 import { VoiceSelector } from "./voice-selector";
 import { QueuePanel } from "./queue-panel";
 import { useTTSSettingsStore, type EngineId } from "@/lib/tts-settings-store";
@@ -94,7 +94,8 @@ function SettingsContent() {
         <Select
           value={engine}
           onValueChange={(v) => {
-            if (v === "fish-speech" || v === "indic-parler") {
+            // indic-parler is intentionally omitted — that engine is disabled.
+            if (v === "fish-speech" || v === "elevenlabs") {
               setEngine(v as EngineId);
             }
           }}
@@ -114,13 +115,24 @@ function SettingsContent() {
                 </div>
               </div>
             </SelectItem>
-            <SelectItem value="indic-parler">
+            <SelectItem value="indic-parler" disabled>
               <div className="flex items-center gap-2">
-                <Languages className="h-3.5 w-3.5 text-primary" />
+                <Languages className="h-3.5 w-3.5 text-muted-foreground" />
                 <div className="flex flex-col items-start">
-                  <span className="text-sm font-medium">Indic Parler-TTS</span>
+                  <span className="text-sm font-medium">Indic Parler-TTS (unavailable)</span>
                   <span className="text-[10px] text-muted-foreground">
-                    Telugu only · description-based voices
+                    Telugu → use Fish Speech with any voice
+                  </span>
+                </div>
+              </div>
+            </SelectItem>
+            <SelectItem value="elevenlabs">
+              <div className="flex items-center gap-2">
+                <Cloud className="h-3.5 w-3.5 text-primary" />
+                <div className="flex flex-col items-start">
+                  <span className="text-sm font-medium">ElevenLabs (cloud)</span>
+                  <span className="text-[10px] text-muted-foreground">
+                    Original quality · el-* voices · paid plan
                   </span>
                 </div>
               </div>
@@ -128,9 +140,9 @@ function SettingsContent() {
           </SelectContent>
         </Select>
         <p className="text-[10px] text-muted-foreground/70">
-          {engine === "indic-parler"
-            ? "Voice list is filtered to Telugu voices only. Output routes through /api/v1/telugu/tts."
-            : "Voice list shows all reference voices. Output routes through /api/tts."}
+          {engine === "elevenlabs"
+            ? "Real ElevenLabs cloud voices (el-*). Requires a paid ElevenLabs plan; output routes through /api/v1/elevenlabs/tts."
+            : "Multilingual — handles any language including Telugu. Pick any voice (or clone one from a reference clip) and type your text. Output routes through /api/tts."}
         </p>
       </div>
 

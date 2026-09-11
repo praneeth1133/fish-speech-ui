@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Sparkles, Loader2, Wand2, Users } from "lucide-react";
 import { useTTSSettingsStore } from "@/lib/tts-settings-store";
 import { ExpressionPicker } from "@/components/expression-picker";
+import { PauseHint } from "@/components/pause-hint";
 import { BatchPipeline } from "@/components/batch-pipeline";
 import { QueuePanel } from "@/components/queue-panel";
 import { insertTagAtCursor } from "@/lib/expression-tags";
@@ -105,6 +106,9 @@ export function TextEditor() {
             </span>
           )}
         </div>
+
+        {/* Pause syntax hint */}
+        <PauseHint system="fish" className="mt-2 px-1" />
 
         {/* Expression tags picker */}
         <ExpressionPicker onInsert={handleInsertTag} />

@@ -584,7 +584,10 @@ export default function VoicesPage() {
               }
             }}
           >
-            <DialogTrigger render={<Button variant="outline" className="gap-2" />}>
+            {/* Hidden: Indic Parler (Telugu) engine is disabled — its backend
+                model is broken. For Telugu, use Upload/Record to clone a voice
+                (Fish Speech reads Telugu fine). */}
+            <DialogTrigger render={<Button variant="outline" className="gap-2 hidden" />}>
               <Languages className="h-4 w-4" />
               Telugu Voice
             </DialogTrigger>

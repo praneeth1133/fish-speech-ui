@@ -35,6 +35,7 @@ import { OMNIVOICE_PRESETS, type OmniVoicePreset } from "@/lib/omnivoice-presets
 import { concatAudioBlobs } from "@/lib/wav-concat";
 import { OmniVoiceCostMeter, recordGeneration } from "@/components/omnivoice-cost-meter";
 import { OmniVoiceSampleButton } from "@/components/omnivoice-sample-button";
+import { PauseHint } from "@/components/pause-hint";
 
 // Curated set of common languages; the model supports 600+ so "Auto" is fine
 // when the user doesn't want to pick. Users can type any BCP-47 name in the
@@ -525,7 +526,12 @@ export default function OmniVoicePage() {
         merged = await concatAudioBlobs(blobs, {
           gapSeconds: 0.3,
           normalizeVolume: true,
-          targetRms: 0.1,
+          // Matches the default in wav-concat. Must track that value: the
+          // level is measured over VOICED frames now, not the whole buffer,
+          // and the old 0.1 was calibrated against the whole-buffer metric —
+          // keeping it here would quietly make multi-voice merges ~2.7 dB
+          // softer than they used to be.
+          targetRms: 0.16,
         });
       } catch (mergeErr) {
         console.error("Merge failed:", mergeErr);
@@ -677,6 +683,7 @@ export default function OmniVoicePage() {
               }
               className="min-h-[120px] resize-y"
             />
+            <PauseHint system="omnivoice" className="mt-2" />
           </div>
 
           {/* Language picker + mode picker */}
