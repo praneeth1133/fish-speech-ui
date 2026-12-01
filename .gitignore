@@ -56,3 +56,6 @@ next-env.d.ts
 /scripts/el-work/wav/
 
 .vercel
+CLAUDE.md
+AGENTS.md
+.claude/
